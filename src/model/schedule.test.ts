@@ -1129,6 +1129,32 @@ describe("buildPositionedEventsForDay", () => {
       expect(result[0].owners).toHaveLength(2);
     });
 
+    it("counts a user only once when the same event appears twice in their calendar", () => {
+      const events = new Map<string, CalDavEvent[]>();
+      events.set("/alice", [
+        makeEvent({ startTime: "09:00", endTime: "10:00", summary: "Standup", uid: "meeting-1" }),
+        makeEvent({ startTime: "09:00", endTime: "10:00", summary: "Standup", uid: "meeting-1" }),
+      ]);
+      const result = buildPositionedEventsForDay([userA], events, "2025-02-10");
+      expect(result).toHaveLength(1);
+      expect(result[0].owners).toHaveLength(1);
+      expect(result[0].owners[0].user).toBe(userA);
+    });
+
+    it("lists each owner once when one user has a duplicate of a shared event", () => {
+      const events = new Map<string, CalDavEvent[]>();
+      events.set("/alice", [
+        makeEvent({ startTime: "09:00", endTime: "10:00", summary: "Standup" }),
+        makeEvent({ startTime: "09:00", endTime: "10:00", summary: "Standup" }),
+      ]);
+      events.set("/bob", [
+        makeEvent({ startTime: "09:00", endTime: "10:00", summary: "Standup" }),
+      ]);
+      const result = buildPositionedEventsForDay([userA, userB], events, "2025-02-10");
+      expect(result).toHaveLength(1);
+      expect(result[0].owners.map((o) => o.user.displayName)).toEqual(["Alice", "Bob"]);
+    });
+
     it("does not merge inaccessible (free-busy-only) events", () => {
       const events = new Map<string, CalDavEvent[]>();
       events.set("/alice", [

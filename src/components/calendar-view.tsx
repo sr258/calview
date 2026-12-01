@@ -315,7 +315,7 @@ function CalendarEventBlock({ pe, onEventClick }: CalendarEventBlockProps) {
 
   // Build label
   let label = isShared
-    ? owners.map((o) => o.user.displayName).join(", ")
+    ? owners.map((o) => o.user.displayName).join("; ")
     : user.displayName;
   if (event.accessible && event.summary) {
     label = event.summary;
@@ -332,14 +332,14 @@ function CalendarEventBlock({ pe, onEventClick }: CalendarEventBlockProps) {
   if (timeStr) tooltipParts.push(timeStr);
   tooltipParts.push(
     isShared
-      ? `Gemeinsamer Termin: ${owners.map((o) => o.user.displayName).join(", ")}`
+      ? `Gemeinsamer Termin: ${owners.map((o) => o.user.displayName).join("; ")}`
       : user.displayName
   );
   if (event.accessible && event.location) {
     tooltipParts.push(`Ort: ${event.location}`);
   }
   if (event.accessible && event.attendees && event.attendees.length > 0) {
-    tooltipParts.push(`Teilnehmer: ${event.attendees.join(", ")}`);
+    tooltipParts.push(`Teilnehmer: ${event.attendees.join("; ")}`);
   }
   const tooltip = tooltipParts.join("\n");
 
