@@ -8,7 +8,12 @@
 
 import { useEffect } from "preact/hooks";
 import type { EventWithOwner } from "../model/types.js";
-import { formatTimeForDisplay } from "../model/schedule.js";
+import {
+  formatTimeForDisplay,
+  getAvailabilityLabel,
+  getClassificationLabel,
+  isPrivateEvent,
+} from "../model/schedule.js";
 
 export interface EventDetailsDialogProps {
   /** The event(s) to display (each paired with its calendar owner), or null to hide the dialog. */
@@ -28,29 +33,6 @@ function formatDateForDisplay(isoDate: string): string {
   return `${getWeekdayName(isoDate)}, ${day}.${month}.${year}`;
 }
 
-function statusLabel(status: string): string {
-  switch (status) {
-    // Free-busy status (FBTYPE)
-    case "BUSY-TENTATIVE":
-      return "Vorläufig";
-    case "BUSY-UNAVAILABLE":
-      return "Abwesend";
-    case "BUSY":
-      return "Belegt";
-    case "FREE":
-      return "Frei";
-    // Visibility class (CLASS) of accessible events
-    case "PUBLIC":
-      return "Öffentlich";
-    case "PRIVATE":
-      return "Privat";
-    case "CONFIDENTIAL":
-      return "Vertraulich";
-    default:
-      return status;
-  }
-}
-
 function EventDetailsEntry({ user, event }: EventWithOwner) {
   const timeRange =
     event.startTime && event.endTime
@@ -67,7 +49,11 @@ function EventDetailsEntry({ user, event }: EventWithOwner) {
       <div class="outlook-mock-field">
         <span class="outlook-mock-label">Betreff:</span>
         <span class="outlook-mock-value">
-          {event.accessible ? event.summary || "(kein Betreff)" : "(nicht einsehbar)"}
+          {event.accessible
+            ? event.summary || "(kein Betreff)"
+            : isPrivateEvent(event)
+              ? "\u{1F512} Privater Termin"
+              : "(nicht einsehbar)"}
         </span>
       </div>
 
@@ -82,9 +68,16 @@ function EventDetailsEntry({ user, event }: EventWithOwner) {
       </div>
 
       <div class="outlook-mock-field">
-        <span class="outlook-mock-label">Status:</span>
-        <span class="outlook-mock-value">{statusLabel(event.status)}</span>
+        <span class="outlook-mock-label">Anzeigen als:</span>
+        <span class="outlook-mock-value">{getAvailabilityLabel(event)}</span>
       </div>
+
+      {isPrivateEvent(event) && (
+        <div class="outlook-mock-field">
+          <span class="outlook-mock-label">Vertraulichkeit:</span>
+          <span class="outlook-mock-value">{getClassificationLabel(event)}</span>
+        </div>
+      )}
 
       {event.location && (
         <div class="outlook-mock-field">
@@ -121,7 +114,14 @@ function EventDetailsEntry({ user, event }: EventWithOwner) {
         </div>
       )}
 
-      {!event.accessible && (
+      {!event.accessible && isPrivateEvent(event) && (
+        <div class="outlook-mock-hint">
+          Dieser Termin ist als privat markiert — Betreff, Organisator,
+          Teilnehmer und weitere Details werden nicht angezeigt.
+        </div>
+      )}
+
+      {!event.accessible && !isPrivateEvent(event) && (
         <div class="outlook-mock-hint">
           Für diesen Kalender ist nur die Frei/Belegt-Zeit sichtbar — Betreff,
           Organisator, Teilnehmer und weitere Details liegen nicht vor.

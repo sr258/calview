@@ -7,7 +7,7 @@
  * Ported from: CalDavClient.java lines 420-661
  */
 
-import type { CalDavEvent } from "../model/types.js";
+import type { CalDavEvent, EventClassification, FreeBusyType } from "../model/types.js";
 import { addDays, DAY_END } from "../model/schedule.js";
 import {
   getDisplayTimeZone,
@@ -23,6 +23,10 @@ const SUMMARY_PATTERN = /^SUMMARY[;:](.*)/m;
 const DURATION_PATTERN = /^DURATION[;:](.*)/m;
 const CLASS_PATTERN = /^CLASS[;:](.*)/m;
 const STATUS_PATTERN = /^STATUS[;:](.*)/m;
+const TRANSP_PATTERN = /^TRANSP[;:](.*)/m;
+// Outlook/Exchange's own busy status ("Anzeigen als"), which is more specific
+// than the standard properties (e.g. it distinguishes "Abwesend" / OOF).
+const MS_BUSYSTATUS_PATTERN = /^X-MICROSOFT-CDO-BUSYSTATUS[;:](.*)/m;
 const RRULE_PATTERN = /^RRULE[;:](.*)/m;
 const UID_PATTERN = /^UID[;:](.*)/m;
 // EXDATE keeps its parameters (e.g. TZID=...) for time zone conversion.
@@ -66,13 +70,23 @@ interface DateTimeProp {
  * a weekly meeting at 09:00 UTC moves in local time. This ensures deleted
  * occurrences are never displayed, regardless of server-side expand support.
  *
+ * Each event's free/busy type is derived from STATUS, TRANSP and Outlook's
+ * X-MICROSOFT-CDO-BUSYSTATUS (see `deriveFreeBusyType`). Cancelled events
+ * (STATUS:CANCELLED) are kept and flagged as `cancelled`, so a cancelled
+ * occurrence of a recurring series still replaces the regular occurrence.
+ *
+ * @param maskPrivate when true, PRIVATE/CONFIDENTIAL events are returned
+ *                    without any details (accessible: false), as Outlook does
+ *                    for other people's private appointments
+ *
  * Ported from: CalDavClient.java parseICalendarData() lines 436-492
  */
 export function parseICalendarData(
   icalData: string,
   accessible: boolean,
   rangeStart?: string,
-  rangeEnd?: string
+  rangeEnd?: string,
+  maskPrivate = false
 ): CalDavEvent[] {
   // Unfold lines: iCal spec says lines can be folded with CRLF + whitespace
   const unfolded = icalData.replace(/\r?\n[ \t]/g, "");
@@ -106,7 +120,8 @@ export function parseICalendarData(
     dtstart: DateTimeProp;
     dtend: DateTimeProp | null;
     duration: string | null;
-    classValue: string | null;
+    meta: EventMeta;
+    accessible: boolean;
     rrule: string | null;
     recurrenceId: DateTimeProp | null;
     location: string | null;
@@ -126,13 +141,6 @@ export function parseICalendarData(
     if (veventEnd === -1) break;
 
     const veventBlock = unfolded.substring(veventStart, veventEnd);
-    const statusValue = extractICalProperty(veventBlock, STATUS_PATTERN);
-
-    // Skip cancelled occurrences
-    if (statusValue !== null && statusValue.trim().toUpperCase() === "CANCELLED") {
-      veventStart = veventEnd + 1;
-      continue;
-    }
 
     const dtstart = extractDateTimeProperty(veventBlock, "DTSTART", resolveTz);
     if (dtstart === null) {
@@ -140,13 +148,17 @@ export function parseICalendarData(
       continue;
     }
 
+    const meta = extractEventMeta(veventBlock);
+    const entryAccessible = accessible && !(maskPrivate && meta.classification !== "PUBLIC");
+
     const entry: VEventEntry = {
       block: veventBlock,
       summary: extractICalProperty(veventBlock, SUMMARY_PATTERN),
       dtstart,
       dtend: extractDateTimeProperty(veventBlock, "DTEND", resolveTz),
       duration: extractICalProperty(veventBlock, DURATION_PATTERN),
-      classValue: extractICalProperty(veventBlock, CLASS_PATTERN),
+      meta,
+      accessible: entryAccessible,
       rrule: extractICalProperty(veventBlock, RRULE_PATTERN),
       recurrenceId: extractDateTimeProperty(veventBlock, "RECURRENCE-ID", resolveTz),
       location: unescapeICalText(extractICalProperty(veventBlock, LOCATION_PATTERN)),
@@ -183,7 +195,6 @@ export function parseICalendarData(
   // Expand master VEVENTs (those with RRULE)
   for (const master of masters) {
     if (rangeStart && rangeEnd) {
-      const status = master.classValue !== null ? master.classValue.trim() : "PUBLIC";
       const isDateOnly = !master.dtstart.value.includes("T");
 
       if (isDateOnly) {
@@ -213,7 +224,7 @@ export function parseICalendarData(
           if (date === null) continue;
           const endDate = spanDays > 0 ? addDays(date, spanDays) : date;
           events.push(makeEvent(
-            master.summary, date, endDate, null, null, status, accessible,
+            master.summary, date, endDate, null, null, master.meta, master.accessible,
             master.location, master.description, master.organizer, master.attendees, master.uid
           ));
         }
@@ -260,26 +271,26 @@ export function parseICalendarData(
 
         events.push(makeEvent(
           master.summary, date, endDate, parseICalTime(start), end !== null ? parseICalTime(end) : null,
-          status, accessible,
+          master.meta, master.accessible,
           master.location, master.description, master.organizer, master.attendees, master.uid
         ));
       }
     } else {
       // No range provided — treat master as a single event (legacy/fallback)
-      const ev = entryToEvent(master, accessible, exdates);
+      const ev = entryToEvent(master, exdates);
       if (ev) { events.push(ev); }
     }
   }
 
   // Add override VEVENTs (individual modified occurrences)
   for (const ov of overrides) {
-    const ev = entryToEvent(ov, accessible, exdates);
+    const ev = entryToEvent(ov, exdates);
     if (ev) { events.push(ev); }
   }
 
   // Add single VEVENTs (non-recurring events)
   for (const single of singles) {
-    const ev = entryToEvent(single, accessible, exdates);
+    const ev = entryToEvent(single, exdates);
     if (ev) { events.push(ev); }
   }
 
@@ -293,10 +304,9 @@ export function parseICalendarData(
 function entryToEvent(
   entry: {
     summary: string | null; dtstart: DateTimeProp; dtend: DateTimeProp | null; duration: string | null;
-    classValue: string | null; location: string | null; description: string | null; organizer: string | null;
-    attendees: string[]; uid: string | null;
+    meta: EventMeta; accessible: boolean;
+    location: string | null; description: string | null; organizer: string | null; attendees: string[]; uid: string | null;
   },
-  accessible: boolean,
   exdates: Set<string>
 ): CalDavEvent | null {
   // Check EXDATE exclusion
@@ -312,15 +322,13 @@ function entryToEvent(
     }
   }
 
-  const status = entry.classValue !== null ? entry.classValue.trim() : "PUBLIC";
-
-  if (!rawStart.includes("T")) {
+    if (!rawStart.includes("T")) {
     // All-day event: dates are not converted
     const date = parseICalDate(rawStart);
     if (date === null) return null;
     const endDate = computeEndDate(rawStart, entry.dtend?.value ?? null, entry.duration, date);
     return makeEvent(
-      entry.summary, date, endDate, null, null, status, accessible,
+      entry.summary, date, endDate, null, null, entry.meta, entry.accessible,
       entry.location, entry.description, entry.organizer, entry.attendees, entry.uid
     );
   }
@@ -338,7 +346,7 @@ function entryToEvent(
 
   return makeEvent(
     entry.summary, date, endDate, parseICalTime(start), end !== null ? parseICalTime(end) : null,
-    status, accessible,
+    entry.meta, entry.accessible,
     entry.location, entry.description, entry.organizer, entry.attendees, entry.uid
   );
 }
@@ -380,6 +388,87 @@ function instantKey(value: string, tz: string | null): string {
   if (!trimmed.includes("T")) return trimmed.substring(0, 8);
   const utc = icalDateTimeToUtc(trimmed, tz);
   return utc !== null ? utcToICalDateTime(utc, "UTC") : trimmed.replace("Z", "");
+}
+
+/**
+ * Availability-related properties of an event, shared by all its occurrences.
+ */
+interface EventMeta {
+  status: FreeBusyType;
+  classification: EventClassification;
+  cancelled: boolean;
+}
+
+/**
+ * Extracts STATUS, TRANSP, X-MICROSOFT-CDO-BUSYSTATUS and CLASS from a
+ * VEVENT block and condenses them into an `EventMeta`.
+ */
+function extractEventMeta(veventBlock: string): EventMeta {
+  const upper = (pattern: RegExp): string | null => {
+    const value = extractICalProperty(veventBlock, pattern);
+    return value !== null ? value.trim().toUpperCase() : null;
+  };
+  const statusValue = upper(STATUS_PATTERN);
+  const cancelled = statusValue === "CANCELLED";
+  return {
+    status: deriveFreeBusyType(statusValue, upper(TRANSP_PATTERN), upper(MS_BUSYSTATUS_PATTERN)),
+    classification: normalizeClassification(upper(CLASS_PATTERN)),
+    cancelled,
+  };
+}
+
+/**
+ * Derives the free/busy type of a VEVENT, following the mapping of
+ * RFC 4791 section 7.10 (CANCELLED or TRANSPARENT -> not busy,
+ * TENTATIVE -> BUSY-TENTATIVE, otherwise BUSY). Outlook's
+ * X-MICROSOFT-CDO-BUSYSTATUS takes precedence when present, since it can
+ * express "out of office" (OOF), which has no standard VEVENT equivalent.
+ */
+export function deriveFreeBusyType(
+  status: string | null,
+  transp: string | null,
+  msBusyStatus: string | null
+): FreeBusyType {
+  if (status === "CANCELLED") return "FREE";
+  switch (msBusyStatus) {
+    case "FREE":
+      return "FREE";
+    case "TENTATIVE":
+      return "BUSY-TENTATIVE";
+    case "BUSY":
+      return "BUSY";
+    case "OOF":
+      return "BUSY-UNAVAILABLE";
+    // WORKINGELSEWHERE and unknown values fall through to the standard mapping
+  }
+  if (transp === "TRANSPARENT") return "FREE";
+  if (status === "TENTATIVE") return "BUSY-TENTATIVE";
+  return "BUSY";
+}
+
+/**
+ * Normalizes a CLASS value. Per RFC 5545, unknown (x-name/iana) classes
+ * must be treated as PRIVATE; a missing CLASS means PUBLIC.
+ */
+function normalizeClassification(classValue: string | null): EventClassification {
+  if (classValue === null || classValue === "" || classValue === "PUBLIC") return "PUBLIC";
+  if (classValue === "CONFIDENTIAL") return "CONFIDENTIAL";
+  return "PRIVATE";
+}
+
+/**
+ * Normalizes an FBTYPE parameter value. Per RFC 5545, unknown values must be
+ * treated as BUSY.
+ */
+function normalizeFbType(fbType: string): FreeBusyType {
+  switch (fbType) {
+    case "FREE":
+    case "BUSY-TENTATIVE":
+    case "BUSY-UNAVAILABLE":
+      return fbType;
+    default:
+      return "BUSY";
+  }
 }
 
 /**
@@ -474,7 +563,7 @@ function makeEvent(
   endDate: string,
   startTime: string | null,
   endTime: string | null,
-  status: string,
+  meta: EventMeta,
   accessible: boolean,
   location: string | null = null,
   description: string | null = null,
@@ -487,17 +576,18 @@ function makeEvent(
   // the fragment on `endDate` runs to the last representable minute of the day.
   // Left as-is it would compare as "00:00", making the event overlap no slot.
   const end = startTime !== null && endTime === "00:00" ? DAY_END : endTime;
+  const { status, classification, cancelled } = meta;
 
   if (accessible) {
     return {
       summary: summary !== null ? summary.trim() : "(Kein Titel)",
-      date, endDate, startTime, endTime: end, status, accessible: true,
+      date, endDate, startTime, endTime: end, status, classification, cancelled, accessible: true,
       location, description, organizer, attendees, uid,
     };
   }
   return {
     summary: null,
-    date, endDate, startTime, endTime: end, status, accessible: false,
+    date, endDate, startTime, endTime: end, status, classification, cancelled, accessible: false,
   };
 }
 
@@ -810,7 +900,7 @@ export function parseFreeBusyResponse(icalBody: string): CalDavEvent[] {
     const rawValue = match[1].trim();
 
     // Extract FBTYPE from parameters if present
-    let fbType = "BUSY"; // default per RFC 4791
+    let fbType: FreeBusyType = "BUSY"; // default per RFC 4791
     let periodsStr = rawValue;
 
     // If the raw match contains parameters (e.g. "FBTYPE=BUSY:periods"),
@@ -822,10 +912,15 @@ export function parseFreeBusyResponse(icalBody: string): CalDavEvent[] {
       periodsStr = rawValue.substring(colonIdx + 1).trim();
 
       // Extract FBTYPE
-      const fbTypeMatch = /FBTYPE=([A-Z-]+)/.exec(params);
+      const fbTypeMatch = /FBTYPE=([A-Za-z-]+)/.exec(params);
       if (fbTypeMatch) {
-        fbType = fbTypeMatch[1];
+        fbType = normalizeFbType(fbTypeMatch[1].toUpperCase());
       }
+    }
+
+    // FREE periods explicitly describe free time, not appointments
+    if (fbType === "FREE") {
+      continue;
     }
 
     // Parse comma-separated periods
@@ -875,7 +970,7 @@ export function parseFreeBusyResponse(icalBody: string): CalDavEvent[] {
       events.push(
         makeEvent(
           null, date, endDate, parseICalTime(start), end !== null ? parseICalTime(end) : null,
-          fbType, false
+          { status: fbType, classification: "PUBLIC", cancelled: false }, false
         )
       );
     }

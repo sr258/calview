@@ -57,23 +57,39 @@ export function HelpDialog({ open, onClose }: HelpDialogProps) {
             <div class="help-color-legend">
               <div class="help-color-item">
                 <span class="help-swatch slot-busy" />
-                <span>Belegt (mit Termindetails)</span>
+                <span>Gebucht (mit Termindetails)</span>
               </div>
               <div class="help-color-item">
                 <span class="help-swatch slot-busy-fb" />
-                <span>Belegt (nur Frei/Belegt-Info)</span>
+                <span>Gebucht (nur Frei/Gebucht-Info)</span>
               </div>
               <div class="help-color-item">
-                <span class="help-swatch slot-busy-tentative" />
-                <span>Vorl&auml;ufig belegt</span>
+                <span class="help-swatch slot-busy slot-tentative" />
+                <span>Mit Vorbehalt (schraffiert)</span>
               </div>
               <div class="help-color-item">
                 <span class="help-swatch slot-busy-unavailable" />
-                <span>Nicht verf&uuml;gbar</span>
+                <span>Abwesend</span>
+              </div>
+              <div class="help-color-item">
+                <span class="help-swatch slot-free-event" />
+                <span>Termin, als &bdquo;Frei&ldquo; angezeigt (blockiert nicht)</span>
+              </div>
+              <div class="help-color-item">
+                <span class="help-swatch slot-cancelled" />
+                <span>Abgesagt (blockiert nicht)</span>
+              </div>
+              <div class="help-color-item">
+                <span class="help-swatch slot-busy-fb slot-private" />
+                <span>&#128274; Privater Termin (ohne Details)</span>
               </div>
               <div class="help-color-item">
                 <span class="help-swatch slot-all-free" />
                 <span>Alle frei</span>
+              </div>
+              <div class="help-color-item">
+                <span class="help-swatch slot-all-free-tentative" />
+                <span>Alle frei, aber mit Terminen unter Vorbehalt</span>
               </div>
             </div>
           </section>

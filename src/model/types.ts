@@ -23,6 +23,21 @@ export interface CalDavUser {
 }
 
 /**
+ * Free/busy type of an event or free-busy period (RFC 5545 FBTYPE).
+ *
+ * - "BUSY": regular, confirmed busy time
+ * - "BUSY-TENTATIVE": tentatively busy (e.g. STATUS:TENTATIVE)
+ * - "BUSY-UNAVAILABLE": unavailable / out of office
+ * - "FREE": the event does not block time (TRANSP:TRANSPARENT, Outlook "Frei", or cancelled)
+ */
+export type FreeBusyType = "BUSY" | "BUSY-TENTATIVE" | "BUSY-UNAVAILABLE" | "FREE";
+
+/**
+ * Access classification of an event (iCalendar CLASS property).
+ */
+export type EventClassification = "PUBLIC" | "PRIVATE" | "CONFIDENTIAL";
+
+/**
  * Represents an event (appointment) from a CalDAV calendar.
  *
  * Ported from: CalDavEvent.java
@@ -33,8 +48,16 @@ export interface CalDavUser {
  *                     equal to `date` for single-day events
  * @property startTime - the start time as "HH:mm", or null for all-day events
  * @property endTime - the end time as "HH:mm", or null for all-day events
- * @property status - the visibility/class of the event (e.g. "PUBLIC", "PRIVATE", "CONFIDENTIAL",
- *                    "BUSY", "BUSY-TENTATIVE", "BUSY-UNAVAILABLE")
+ * @property status - how the event affects the owner's availability, as a free/busy type
+ *                    (RFC 5545 FBTYPE). For calendar-query events it is derived from the
+ *                    VEVENT's STATUS, TRANSP and (if present) Outlook's X-MICROSOFT-CDO-BUSYSTATUS;
+ *                    for free-busy-only events it is the FBTYPE of the FREEBUSY period.
+ *                    Cancelled events always have "FREE".
+ * @property classification - the event's access classification (iCalendar CLASS). "PRIVATE"
+ *                    and "CONFIDENTIAL" events from other people's calendars are delivered
+ *                    without details (see `accessible`). Defaults to "PUBLIC".
+ * @property cancelled - whether the event has STATUS:CANCELLED. Cancelled events are still
+ *                    shown (struck through), but never count as busy time.
  * @property accessible - whether the event details are visible to the current user
  * @property location - the LOCATION property value, or null if absent or inaccessible
  * @property description - the DESCRIPTION property value, or null if absent or inaccessible
@@ -53,7 +76,9 @@ export interface CalDavEvent {
   endDate: string;
   startTime: string | null;
   endTime: string | null;
-  status: string;
+  status: FreeBusyType;
+  classification?: EventClassification;
+  cancelled?: boolean;
   accessible: boolean;
   location?: string | null;
   description?: string | null;
@@ -70,7 +95,11 @@ export interface CalDavEvent {
  * @property cssClass - the CSS class to apply to the cell
  * @property label - short text to display in the cell (may be null)
  * @property tooltip - tooltip text (may be null)
- * @property busy - whether this slot is considered busy (used for "All Free" calculation)
+ * @property busy - whether this slot is considered (definitely) busy (used for "All Free"
+ *                  calculation). Slots occupied only by tentative, free or cancelled events
+ *                  are not busy.
+ * @property tentative - whether this slot is occupied only by tentative events, i.e. it is
+ *                  not busy but also not entirely free (optional, defaults to false)
  * @property eventKey - composite key identifying the event in this slot (used for merging adjacent slots)
  * @property events - the actual calendar events overlapping this slot (empty for free/summary slots),
  *                    kept so a click on the slot can show event details instead of creating a new one
@@ -80,6 +109,7 @@ export interface SlotInfo {
   label: string | null;
   tooltip: string | null;
   busy: boolean;
+  tentative?: boolean;
   eventKey: string | null;
   events?: CalDavEvent[];
 }
