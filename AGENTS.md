@@ -73,7 +73,9 @@ calview/
 │   │   ├── http.ts               # HTTP abstraction (Tauri plugin vs fetch)
 │   │   ├── caldav-client.ts      # CalDAV protocol: XML building, REPORT requests, parsing
 │   │   ├── caldav-client.test.ts # CalDAV client tests (28 tests)
-│   │   └── ical-parser.ts        # iCalendar text parsing (regex-based)
+│   │   ├── ical-parser.ts        # iCalendar text parsing (regex-based)
+│   │   ├── timezone.ts           # Time zone conversion (Intl), TZID resolution
+│   │   └── timezone.test.ts      # Time zone conversion/parsing tests
 │   ├── model/
 │   │   ├── types.ts              # CalDavUser, CalDavEvent, ConnectionInfo, ScheduleRow, etc.
 │   │   ├── schedule.ts           # Pure functions: slot computation, free-slot logic
@@ -110,7 +112,8 @@ calview/
 1. **Signal-based State**: All mutable state lives in `app-state.ts` as Preact Signals. Components are reactive and re-render when the signals they read change.
 2. **Pure Computation**: Schedule logic (slot mapping, overlap detection, CSS class selection) is implemented as pure functions in `model/schedule.ts`, fully testable without UI.
 3. **HTTP Abstraction**: `services/http.ts` detects Tauri vs browser at runtime. In dev, requests go through Vite's proxy. In production, Tauri's Rust HTTP plugin bypasses CORS.
-4. **No External XML/iCal Libraries**: XML is parsed with the browser's built-in `DOMParser`. iCalendar data is parsed with regex (ported 1:1 from the original Java implementation).
+4. **Time Zones**: All date-times are converted to the display time zone (system time zone) during parsing via `services/timezone.ts`, which uses the built-in `Intl` API. UTC values and `TZID` values (IANA, vendor-prefixed, Windows/Outlook names, `X-LIC-LOCATION`) are converted; floating times and all-day dates stay unchanged. Recurrences are expanded in the event's own zone. Tests pin the display zone to UTC (`src/test/setup.ts`).
+5. **No External XML/iCal Libraries**: XML is parsed with the browser's built-in `DOMParser`. iCalendar data is parsed with regex (ported 1:1 from the original Java implementation).
 
 ### Action Functions (in `app-state.ts`)
 

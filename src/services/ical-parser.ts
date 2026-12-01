@@ -9,20 +9,26 @@
 
 import type { CalDavEvent } from "../model/types.js";
 import { addDays, DAY_END } from "../model/schedule.js";
+import {
+  getDisplayTimeZone,
+  icalDateTimeToUtc,
+  resolveTimeZoneId,
+  utcToICalDateTime,
+} from "./timezone.js";
 
 // ─── iCalendar property patterns ─────────────────────────────────────────────
 // Ported from CalDavClient.java lines 421-426
 
 const SUMMARY_PATTERN = /^SUMMARY[;:](.*)/m;
-const DTSTART_PATTERN = /^DTSTART[;:](.*)/m;
-const DTEND_PATTERN = /^DTEND[;:](.*)/m;
 const DURATION_PATTERN = /^DURATION[;:](.*)/m;
 const CLASS_PATTERN = /^CLASS[;:](.*)/m;
 const STATUS_PATTERN = /^STATUS[;:](.*)/m;
 const RRULE_PATTERN = /^RRULE[;:](.*)/m;
-const RECURRENCE_ID_PATTERN = /^RECURRENCE-ID[;:](.*)/m;
 const UID_PATTERN = /^UID[;:](.*)/m;
-const EXDATE_PATTERN = /^EXDATE[;:](.*)/gm;
+// EXDATE keeps its parameters (e.g. TZID=...) for time zone conversion.
+const EXDATE_LINE_PATTERN = /^EXDATE([;:].*)$/gm;
+// VTIMEZONE components may carry the IANA name as X-LIC-LOCATION.
+const VTIMEZONE_PATTERN = /BEGIN:VTIMEZONE([\s\S]*?)END:VTIMEZONE/g;
 const FREEBUSY_PATTERN = /^FREEBUSY[;:](.*)/gm;
 const LOCATION_PATTERN = /^LOCATION[;:](.*)/m;
 const DESCRIPTION_PATTERN = /^DESCRIPTION[;:](.*)/m;
@@ -38,13 +44,27 @@ const ATTENDEE_LINE_PATTERN = /^ATTENDEE(.*)$/gm;
 
 // ─── Public API ──────────────────────────────────────────────────────────────
 
+/** A date/date-time property value together with its resolved time zone. */
+interface DateTimeProp {
+  /** raw value, e.g. "20250210T100000", "20250210T090000Z" or "20250210" */
+  value: string;
+  /** resolved IANA zone from the TZID parameter; null for UTC/floating/date values */
+  tz: string | null;
+}
+
 /**
  * Parses raw iCalendar text data into CalDavEvent records.
  *
+ * All date-time values are converted to the display time zone (see
+ * timezone.ts): UTC values ("...Z") and values with a TZID parameter are
+ * shifted accordingly, floating values and all-day dates are kept as-is.
+ *
  * When rangeStart/rangeEnd are provided, recurring events (with RRULE)
  * are expanded client-side within that range, with EXDATE dates excluded.
- * This ensures deleted occurrences are never displayed, regardless of
- * server-side expand support.
+ * Expansion happens in the event's own time zone, so a weekly meeting at
+ * 10:00 Europe/Berlin stays at 10:00 across daylight saving changes, while
+ * a weekly meeting at 09:00 UTC moves in local time. This ensures deleted
+ * occurrences are never displayed, regardless of server-side expand support.
  *
  * Ported from: CalDavClient.java parseICalendarData() lines 436-492
  */
@@ -56,27 +76,24 @@ export function parseICalendarData(
 ): CalDavEvent[] {
   // Unfold lines: iCal spec says lines can be folded with CRLF + whitespace
   const unfolded = icalData.replace(/\r?\n[ \t]/g, "");
+  const resolveTz = createTimeZoneResolver(unfolded);
 
-  // Collect all EXDATE values (deleted occurrences of recurring events).
+  // Collect all EXDATE values (deleted occurrences of recurring events),
+  // keyed by their UTC instant (see instantKey()).
   const exdates = new Set<string>();
-  EXDATE_PATTERN.lastIndex = 0;
+  EXDATE_LINE_PATTERN.lastIndex = 0;
   let exdateMatch: RegExpExecArray | null;
-  while ((exdateMatch = EXDATE_PATTERN.exec(unfolded)) !== null) {
-    const rawValue = exdateMatch[1].trim();
-    let dateList = rawValue;
-    const colonIdx = rawValue.indexOf(":");
-    if (colonIdx >= 0 && rawValue.includes("=")) {
-      dateList = rawValue.substring(colonIdx + 1).trim();
-    }
-    for (const dateStr of dateList.split(",")) {
+  while ((exdateMatch = EXDATE_LINE_PATTERN.exec(unfolded)) !== null) {
+    const { params, value } = splitPropertyLine(exdateMatch[1]);
+    const tz = resolveTz(getICalParam(params, "TZID"));
+    for (const dateStr of value.split(",")) {
       const trimmed = dateStr.trim();
       if (trimmed.length >= 8) {
-        const normalized = trimmed.replace("Z", "");
-        exdates.add(normalized);
+        exdates.add(instantKey(trimmed, tz));
         // Also add date-only key to handle timezone offset mismatches
-        // (e.g. DTSTART in local time vs EXDATE in UTC)
-        if (normalized.length > 8) {
-          exdates.add(normalized.substring(0, 8));
+        // (e.g. DTSTART in local time vs EXDATE without TZID)
+        if (trimmed.length > 8) {
+          exdates.add(trimmed.substring(0, 8));
         }
       }
     }
@@ -86,12 +103,12 @@ export function parseICalendarData(
   interface VEventEntry {
     block: string;
     summary: string | null;
-    dtstart: string;       // raw extracted value (e.g. "20250210T100000Z")
-    dtend: string | null;
+    dtstart: DateTimeProp;
+    dtend: DateTimeProp | null;
     duration: string | null;
     classValue: string | null;
     rrule: string | null;
-    recurrenceId: string | null;
+    recurrenceId: DateTimeProp | null;
     location: string | null;
     description: string | null;
     organizer: string | null;
@@ -117,7 +134,7 @@ export function parseICalendarData(
       continue;
     }
 
-    const dtstart = extractICalProperty(veventBlock, DTSTART_PATTERN);
+    const dtstart = extractDateTimeProperty(veventBlock, "DTSTART", resolveTz);
     if (dtstart === null) {
       veventStart = veventEnd + 1;
       continue;
@@ -127,11 +144,11 @@ export function parseICalendarData(
       block: veventBlock,
       summary: extractICalProperty(veventBlock, SUMMARY_PATTERN),
       dtstart,
-      dtend: extractICalProperty(veventBlock, DTEND_PATTERN),
+      dtend: extractDateTimeProperty(veventBlock, "DTEND", resolveTz),
       duration: extractICalProperty(veventBlock, DURATION_PATTERN),
       classValue: extractICalProperty(veventBlock, CLASS_PATTERN),
       rrule: extractICalProperty(veventBlock, RRULE_PATTERN),
-      recurrenceId: extractICalProperty(veventBlock, RECURRENCE_ID_PATTERN),
+      recurrenceId: extractDateTimeProperty(veventBlock, "RECURRENCE-ID", resolveTz),
       location: unescapeICalText(extractICalProperty(veventBlock, LOCATION_PATTERN)),
       description: unescapeICalText(extractICalProperty(veventBlock, DESCRIPTION_PATTERN)),
       organizer: extractOrganizer(veventBlock),
@@ -156,79 +173,96 @@ export function parseICalendarData(
   const overridesByDate = new Map<string, VEventEntry>();
   for (const ov of overrides) {
     const recId = ov.recurrenceId!;
-    const normalized = recId.replace("Z", "");
-    overridesByDate.set(normalized, ov);
+    overridesByDate.set(instantKey(recId.value, recId.tz), ov);
     // Also key by date-only for all-day matching
-    if (normalized.length > 8) {
-      overridesByDate.set(normalized.substring(0, 8), ov);
+    if (recId.value.length > 8) {
+      overridesByDate.set(recId.value.substring(0, 8), ov);
     }
   }
 
   // Expand master VEVENTs (those with RRULE)
   for (const master of masters) {
     if (rangeStart && rangeEnd) {
-      // The master's day span (all-day, multi-day or overnight) is carried over
-      // to every occurrence. Expand from `spanDays` before the range start so
-      // occurrences that begin before the range but still reach into it are
-      // not dropped.
-      const masterStartDate = parseICalDate(master.dtstart);
-      const spanDays = masterStartDate !== null
-        ? daysBetweenISODates(
-            masterStartDate,
-            computeEndDate(master.dtstart, master.dtend, master.duration, masterStartDate)
-          )
-        : 0;
+      const status = master.classValue !== null ? master.classValue.trim() : "PUBLIC";
+      const isDateOnly = !master.dtstart.value.includes("T");
 
+      if (isDateOnly) {
+        // All-day events are not tied to a time zone. The master's day span
+        // is carried over to every occurrence. Expand from `spanDays` before
+        // the range start so occurrences that begin before the range but
+        // still reach into it are not dropped.
+        const masterStartDate = parseICalDate(master.dtstart.value);
+        const spanDays = masterStartDate !== null
+          ? daysBetweenISODates(
+              masterStartDate,
+              computeEndDate(master.dtstart.value, master.dtend?.value ?? null, master.duration, masterStartDate)
+            )
+          : 0;
+
+        const occurrences = expandRRule(
+          master.dtstart.value,
+          master.rrule!,
+          exdates,
+          spanDays > 0 ? addDays(rangeStart, -spanDays) : rangeStart,
+          rangeEnd
+        );
+
+        for (const occDtstart of occurrences) {
+          if (overridesByDate.has(occDtstart)) continue;
+          const date = parseICalDate(occDtstart);
+          if (date === null) continue;
+          const endDate = spanDays > 0 ? addDays(date, spanDays) : date;
+          events.push(makeEvent(
+            master.summary, date, endDate, null, null, status, accessible,
+            master.location, master.description, master.organizer, master.attendees, master.uid
+          ));
+        }
+        continue;
+      }
+
+      // Timed events: expand in the event's own time zone, then convert each
+      // occurrence (as an absolute instant) to the display time zone.
+      const masterStartUtc = icalDateTimeToUtc(master.dtstart.value, master.dtstart.tz);
+      if (masterStartUtc === null) continue;
+      const masterEndUtc = resolveEndUtc(master.dtstart, masterStartUtc, master.dtend, master.duration);
+      const durationMs = masterEndUtc !== null ? Math.max(0, masterEndUtc - masterStartUtc) : 0;
+
+      // Widen the expansion window: one day for time zone offsets, plus the
+      // event's length so occurrences starting before the range still count.
+      const spanDays = Math.ceil(durationMs / 86400000);
       const occurrences = expandRRule(
-        master.dtstart,
+        master.dtstart.value,
         master.rrule!,
         exdates,
-        spanDays > 0 ? addDays(rangeStart, -spanDays) : rangeStart,
-        rangeEnd
+        addDays(rangeStart, -(spanDays + 1)),
+        addDays(rangeEnd, 1),
+        master.dtstart.tz
       );
 
       for (const occDtstart of occurrences) {
-        const normalized = occDtstart.replace("Z", "");
-        // Check if there's an override for this occurrence
-        const override = overridesByDate.get(normalized)
-          ?? overridesByDate.get(normalized.substring(0, 8));
+        // Check if there's an override for this occurrence (it is added
+        // below together with the other overrides)
+        const override = overridesByDate.get(instantKey(occDtstart, master.dtstart.tz))
+          ?? overridesByDate.get(occDtstart.substring(0, 8));
+        if (override) continue;
 
-        if (override) {
-          // Use override properties (it will be added below with overrides)
-          continue;
-        }
+        const occStartUtc = icalDateTimeToUtc(occDtstart, master.dtstart.tz);
+        if (occStartUtc === null) continue;
+        const start = utcToICalDateTime(occStartUtc);
+        const end = masterEndUtc !== null ? utcToICalDateTime(occStartUtc + durationMs) : null;
 
-        // Create event from master properties with adjusted date/time
-        const date = parseICalDate(occDtstart);
+        const date = parseICalDate(start);
         if (date === null) continue;
+        const endDate = computeEndDate(start, end, null, date);
 
-        const startTime = parseICalTime(occDtstart);
-        let endTime: string | null = null;
-        const endDate = spanDays > 0 ? addDays(date, spanDays) : date;
+        // Drop occurrences that only fell into the widened window
+        if (endDate < rangeStart || date >= rangeEnd) continue;
 
-        // Compute end time from the master's DTEND offset or DURATION
-        if (master.dtend !== null && startTime !== null) {
-          const masterStartTime = parseICalTime(master.dtstart);
-          const masterEndTime = parseICalTime(master.dtend);
-          if (masterStartTime !== null && masterEndTime !== null) {
-            // Compute duration from master and apply to occurrence. An end
-            // time before the start time means the event runs past midnight.
-            const startMins = parseTimeToMinutes(masterStartTime);
-            const endMins = parseTimeToMinutes(masterEndTime);
-            const durationMins = (endMins - startMins + MINUTES_PER_DAY) % MINUTES_PER_DAY;
-            const occStartMins = parseTimeToMinutes(startTime);
-            endTime = formatMinutesToTime(occStartMins + durationMins);
-          }
-        } else if (master.duration !== null && startTime !== null) {
-          endTime = parseDurationEndTime(startTime, master.duration.trim());
-        }
-
-        const status = master.classValue !== null ? master.classValue.trim() : "PUBLIC";
-        const ev = makeEvent(
-          master.summary, date, endDate, startTime, endTime, status, accessible,
+        events.push(makeEvent(
+          master.summary, date, endDate, parseICalTime(start), end !== null ? parseICalTime(end) : null,
+          status, accessible,
           master.location, master.description, master.organizer, master.attendees, master.uid
-        );
-        events.push(ev);
+        ));
       }
     } else {
       // No range provided — treat master as a single event (legacy/fallback)
@@ -254,44 +288,98 @@ export function parseICalendarData(
 
 /**
  * Converts a parsed VEVENT entry to a CalDavEvent, filtering against EXDATE.
+ * Date-time values are converted to the display time zone.
  */
 function entryToEvent(
   entry: {
-    summary: string | null; dtstart: string; dtend: string | null; duration: string | null; classValue: string | null;
-    location: string | null; description: string | null; organizer: string | null; attendees: string[]; uid: string | null;
+    summary: string | null; dtstart: DateTimeProp; dtend: DateTimeProp | null; duration: string | null;
+    classValue: string | null; location: string | null; description: string | null; organizer: string | null;
+    attendees: string[]; uid: string | null;
   },
   accessible: boolean,
   exdates: Set<string>
 ): CalDavEvent | null {
   // Check EXDATE exclusion
-  const normalizedDtstart = entry.dtstart.replace("Z", "");
-  const dateOnly = normalizedDtstart.substring(0, 8);
-  if (exdates.has(normalizedDtstart) || exdates.has(dateOnly)) {
+  const rawStart = entry.dtstart.value;
+  const dateOnly = rawStart.substring(0, 8);
+  if (exdates.has(instantKey(rawStart, entry.dtstart.tz)) || exdates.has(dateOnly)) {
     return null;
   }
   // Check datetime EXDATE against date-only DTSTART
-  if (normalizedDtstart.length <= 8) {
+  if (rawStart.length <= 8) {
     for (const exdate of exdates) {
       if (exdate.startsWith(dateOnly)) return null;
     }
   }
 
-  const date = parseICalDate(entry.dtstart);
-  const startTime = parseICalTime(entry.dtstart);
-  let endTime = entry.dtend !== null ? parseICalTime(entry.dtend) : null;
-  if (endTime === null && entry.duration !== null && startTime !== null) {
-    endTime = parseDurationEndTime(startTime, entry.duration.trim());
-  }
   const status = entry.classValue !== null ? entry.classValue.trim() : "PUBLIC";
 
-  if (date === null) return null;
+  if (!rawStart.includes("T")) {
+    // All-day event: dates are not converted
+    const date = parseICalDate(rawStart);
+    if (date === null) return null;
+    const endDate = computeEndDate(rawStart, entry.dtend?.value ?? null, entry.duration, date);
+    return makeEvent(
+      entry.summary, date, endDate, null, null, status, accessible,
+      entry.location, entry.description, entry.organizer, entry.attendees, entry.uid
+    );
+  }
 
-  const endDate = computeEndDate(entry.dtstart, entry.dtend, entry.duration, date);
+  const startUtc = icalDateTimeToUtc(rawStart, entry.dtstart.tz);
+  if (startUtc === null) return null;
+  const endUtc = resolveEndUtc(entry.dtstart, startUtc, entry.dtend, entry.duration);
+
+  const start = utcToICalDateTime(startUtc);
+  const end = endUtc !== null ? utcToICalDateTime(endUtc) : null;
+
+  const date = parseICalDate(start);
+  if (date === null) return null;
+  const endDate = computeEndDate(start, end, null, date);
 
   return makeEvent(
-    entry.summary, date, endDate, startTime, endTime, status, accessible,
+    entry.summary, date, endDate, parseICalTime(start), end !== null ? parseICalTime(end) : null,
+    status, accessible,
     entry.location, entry.description, entry.organizer, entry.attendees, entry.uid
   );
+}
+
+/**
+ * Computes the (exclusive) end instant of a timed event from DTEND or
+ * DURATION. Returns null if the event has neither or they cannot be parsed.
+ */
+function resolveEndUtc(
+  dtstart: DateTimeProp,
+  startUtc: number,
+  dtend: DateTimeProp | null,
+  duration: string | null
+): number | null {
+  if (dtend !== null) {
+    const endUtc = icalDateTimeToUtc(dtend.value, dtend.tz);
+    if (endUtc !== null) return endUtc;
+    // A date-only DTEND on a timed event: treat as midnight in the start's zone
+    const endDate = parseICalDate(dtend.value);
+    if (endDate !== null) {
+      return icalDateTimeToUtc(formatICalDate(endDate) + "T000000" + (dtstart.value.endsWith("Z") ? "Z" : ""), dtstart.tz);
+    }
+    return null;
+  }
+  if (duration !== null) {
+    const minutes = parseDurationMinutes(duration.trim());
+    return minutes !== null ? startUtc + minutes * 60000 : null;
+  }
+  return null;
+}
+
+/**
+ * Key identifying an occurrence instant for EXDATE / RECURRENCE-ID matching:
+ * date-time values are normalized to their UTC wall-clock time
+ * "YYYYMMDDTHHmmss" (without "Z"), date-only values stay "YYYYMMDD".
+ */
+function instantKey(value: string, tz: string | null): string {
+  const trimmed = value.trim();
+  if (!trimmed.includes("T")) return trimmed.substring(0, 8);
+  const utc = icalDateTimeToUtc(trimmed, tz);
+  return utc !== null ? utcToICalDateTime(utc, "UTC") : trimmed.replace("Z", "");
 }
 
 /**
@@ -465,6 +553,8 @@ const DAY_MAP: Record<string, number> = {
  * @param exdates        set of normalized EXDATE strings to exclude
  * @param rangeStart     week start as "YYYY-MM-DD"
  * @param rangeEnd       week end as "YYYY-MM-DD"
+ * @param timeZone       resolved IANA zone of the master DTSTART (null for UTC
+ *                       or floating values); used for EXDATE/UNTIL matching
  * @returns array of DTSTART strings for valid occurrences in the range
  */
 export function expandRRule(
@@ -472,24 +562,38 @@ export function expandRRule(
   rruleStr: string,
   exdates: Set<string>,
   rangeStart: string,
-  rangeEnd: string
+  rangeEnd: string,
+  timeZone: string | null = null
 ): string[] {
   const rrule = parseRRuleString(rruleStr);
   const results: string[] = [];
 
-  // Parse master DTSTART into a Date for arithmetic
+  // Parse master DTSTART into a Date for arithmetic. The Date's UTC fields
+  // hold the wall-clock time in the event's own zone, so day/week/month
+  // steps keep the local time of day across daylight saving changes.
   const isDateOnly = !masterDtstart.includes("T");
+  const isUtc = masterDtstart.trim().endsWith("Z");
   const masterDate = icalToDate(masterDtstart);
   if (masterDate === null) return results;
 
   const rangeStartDate = new Date(rangeStart + "T00:00:00Z");
   const rangeEndDate = new Date(rangeEnd + "T00:00:00Z");
 
-  // Parse UNTIL if present
+  // Parse UNTIL if present. For zoned or floating start times UNTIL is
+  // usually given in UTC and must be converted to the event's wall clock.
   let untilDate: Date | null = null;
   if (rrule.until !== null) {
-    untilDate = icalToDate(rrule.until);
+    const untilUtc = !isDateOnly && !isUtc && rrule.until.trim().endsWith("Z")
+      ? icalDateTimeToUtc(rrule.until, null)
+      : null;
+    untilDate = untilUtc !== null
+      ? icalToDate(utcToICalDateTime(untilUtc, timeZone ?? getDisplayTimeZone()))
+      : icalToDate(rrule.until);
   }
+
+  /** Whether an occurrence is excluded by an EXDATE. */
+  const isExcluded = (dtstr: string): boolean =>
+    exdates.has(instantKey(dtstr, timeZone)) || exdates.has(dtstr.substring(0, 8));
 
   // For WEEKLY with BYDAY, we need to know which days to generate
   const byDayNums: number[] | null = rrule.byDay
@@ -545,9 +649,8 @@ export function expandRRule(
         if (untilDate !== null && occDate > untilDate) break;
 
         if (occDate >= rangeStartDate && occDate < rangeEndDate) {
-          const dtstr = dateToICal(occDate, isDateOnly);
-          const normalized = dtstr.replace("Z", "");
-          if (!exdates.has(normalized) && !exdates.has(normalized.substring(0, 8))) {
+          const dtstr = dateToICal(occDate, isDateOnly, isUtc);
+          if (!isExcluded(dtstr)) {
             results.push(dtstr);
           }
         }
@@ -567,9 +670,8 @@ export function expandRRule(
         if (rrule.byMonthDay.includes(dom)) {
           count++;
           if (current >= rangeStartDate && current < rangeEndDate) {
-            const dtstr = dateToICal(current, isDateOnly);
-            const normalized = dtstr.replace("Z", "");
-            if (!exdates.has(normalized) && !exdates.has(normalized.substring(0, 8))) {
+            const dtstr = dateToICal(current, isDateOnly, isUtc);
+            if (!isExcluded(dtstr)) {
               results.push(dtstr);
             }
           }
@@ -577,9 +679,8 @@ export function expandRRule(
       } else {
         count++;
         if (current >= rangeStartDate && current < rangeEndDate) {
-          const dtstr = dateToICal(current, isDateOnly);
-          const normalized = dtstr.replace("Z", "");
-          if (!exdates.has(normalized) && !exdates.has(normalized.substring(0, 8))) {
+          const dtstr = dateToICal(current, isDateOnly, isUtc);
+          if (!isExcluded(dtstr)) {
             results.push(dtstr);
           }
         }
@@ -640,9 +741,10 @@ function icalToDate(dtValue: string): Date | null {
 }
 
 /**
- * Converts a Date object back to an iCal date/datetime string.
+ * Converts a Date object back to an iCal date/datetime string, keeping the
+ * master's form (UTC with "Z" suffix, or zoned/floating without).
  */
-function dateToICal(date: Date, dateOnly: boolean): string {
+function dateToICal(date: Date, dateOnly: boolean, utc: boolean): string {
   const y = date.getUTCFullYear().toString();
   const m = String(date.getUTCMonth() + 1).padStart(2, "0");
   const d = String(date.getUTCDate()).padStart(2, "0");
@@ -652,7 +754,7 @@ function dateToICal(date: Date, dateOnly: boolean): string {
   const hh = String(date.getUTCHours()).padStart(2, "0");
   const mm = String(date.getUTCMinutes()).padStart(2, "0");
   const ss = String(date.getUTCSeconds()).padStart(2, "0");
-  return `${y}${m}${d}T${hh}${mm}${ss}Z`;
+  return `${y}${m}${d}T${hh}${mm}${ss}${utc ? "Z" : ""}`;
 }
 
 /**
@@ -743,10 +845,10 @@ export function parseFreeBusyResponse(icalBody: string): CalDavEvent[] {
       const startStr = trimmed.substring(0, slashIdx);
       const endOrDuration = trimmed.substring(slashIdx + 1);
 
-      const date = parseICalDate(startStr);
-      const startTime = parseICalTime(startStr);
-
-      if (date === null) {
+      // FREEBUSY periods are always in UTC (RFC 5545 §3.8.2.6); convert
+      // start and end to the display time zone.
+      const startUtc = icalDateTimeToUtc(startStr, null);
+      if (startUtc === null) {
         console.warn(
           "Could not parse date from FREEBUSY period:",
           startStr
@@ -754,21 +856,27 @@ export function parseFreeBusyResponse(icalBody: string): CalDavEvent[] {
         continue;
       }
 
-      let endTime: string | null;
-      let endDate: string;
+      let endUtc: number | null;
       if (endOrDuration.startsWith("P")) {
         // ISO 8601 duration like PT1H, PT30M, PT1H30M
-        endTime = parseDurationEndTime(startTime, endOrDuration);
-        endDate = computeEndDate(startStr, null, endOrDuration, date);
+        const minutes = parseDurationMinutes(endOrDuration);
+        endUtc = minutes !== null ? startUtc + minutes * 60000 : null;
       } else {
-        endTime = parseICalTime(endOrDuration);
-        // The period end is exclusive, so a block ending at midnight does not
-        // occupy the following day.
-        endDate = computeEndDate(startStr, endOrDuration, null, date);
+        endUtc = icalDateTimeToUtc(endOrDuration, null);
       }
 
+      const start = utcToICalDateTime(startUtc);
+      const end = endUtc !== null ? utcToICalDateTime(endUtc) : null;
+      const date = parseICalDate(start)!;
+      // The period end is exclusive, so a block ending at midnight does not
+      // occupy the following day.
+      const endDate = computeEndDate(start, end, null, date);
+
       events.push(
-        makeEvent(null, date, endDate, startTime, endTime, fbType, false)
+        makeEvent(
+          null, date, endDate, parseICalTime(start), end !== null ? parseICalTime(end) : null,
+          fbType, false
+        )
       );
     }
   }
@@ -777,6 +885,75 @@ export function parseFreeBusyResponse(icalBody: string): CalDavEvent[] {
 }
 
 // ─── Helper functions ────────────────────────────────────────────────────────
+
+/**
+ * Splits the remainder of a property line after the property name (starting
+ * with ";" for parameters or ":" for the value) into params and value.
+ */
+function splitPropertyLine(rest: string): { params: string; value: string } {
+  if (rest.startsWith(":")) {
+    return { params: "", value: rest.substring(1).trim() };
+  }
+  const { params, value } = splitPropertyParamsAndValue(rest.substring(1));
+  return { params, value: value.trim() };
+}
+
+/**
+ * Returns the value of a property parameter (e.g. TZID) from a parameter
+ * list like `TZID="W. Europe Standard Time";VALUE=DATE-TIME`, or null.
+ */
+function getICalParam(params: string, name: string): string | null {
+  for (const part of splitICalParams(params)) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    if (part.substring(0, eqIdx).trim().toUpperCase() !== name) continue;
+    return part.substring(eqIdx + 1).trim().replace(/^"(.*)"$/, "$1");
+  }
+  return null;
+}
+
+/**
+ * Extracts a DATE / DATE-TIME property (DTSTART, DTEND, RECURRENCE-ID)
+ * from a VEVENT block together with its resolved TZID.
+ */
+function extractDateTimeProperty(
+  block: string,
+  name: string,
+  resolveTz: (tzid: string | null) => string | null
+): DateTimeProp | null {
+  const match = new RegExp(`^${name}([;:].*)$`, "m").exec(block);
+  if (!match) return null;
+  const { params, value } = splitPropertyLine(match[1]);
+  if (value === "") return null;
+  const isUtcOrDate = value.endsWith("Z") || !value.includes("T");
+  return { value, tz: isUtcOrDate ? null : resolveTz(getICalParam(params, "TZID")) };
+}
+
+/**
+ * Creates a memoizing TZID resolver for one iCalendar object, using
+ * X-LIC-LOCATION hints from its VTIMEZONE components where available.
+ */
+function createTimeZoneResolver(unfolded: string): (tzid: string | null) => string | null {
+  const hints = new Map<string, string>();
+  VTIMEZONE_PATTERN.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = VTIMEZONE_PATTERN.exec(unfolded)) !== null) {
+    const tzid = /^TZID[;:](.*)$/m.exec(m[1]);
+    const location = /^X-LIC-LOCATION[;:](.*)$/m.exec(m[1]);
+    if (tzid && location) {
+      hints.set(tzid[1].trim(), location[1].trim());
+    }
+  }
+
+  const cache = new Map<string, string | null>();
+  return (tzid) => {
+    if (tzid === null) return null;
+    if (!cache.has(tzid)) {
+      cache.set(tzid, resolveTimeZoneId(tzid, hints.get(tzid)));
+    }
+    return cache.get(tzid)!;
+  };
+}
 
 /**
  * Extracts an iCalendar property value from a VEVENT block.

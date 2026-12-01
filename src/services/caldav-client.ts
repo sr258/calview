@@ -20,6 +20,11 @@ import {
   parseFreeBusyResponse,
   formatICalDate,
 } from "./ical-parser.js";
+import {
+  getDisplayTimeZone,
+  icalDateTimeToUtc,
+  utcToICalUtcString,
+} from "./timezone.js";
 
 // ─── XML Namespace constants ─────────────────────────────────────────────────
 // Ported from CalDavClient.java lines 53-54
@@ -604,6 +609,15 @@ export async function searchUsers(
 }
 
 /**
+ * Converts midnight of an ISO date "YYYY-MM-DD" in the display time zone
+ * to a UTC iCal date-time string "YYYYMMDDTHHmmssZ".
+ */
+export function localMidnightAsUtcString(isoDate: string): string {
+  const utc = icalDateTimeToUtc(formatICalDate(isoDate) + "T000000", getDisplayTimeZone())!;
+  return utcToICalUtcString(utc);
+}
+
+/**
  * Fetches events for the specified week from a user's default calendar.
  *
  * Uses a smart fallback strategy: first attempts a calendar-query for full
@@ -649,8 +663,10 @@ export async function fetchWeekEvents(
       "-" +
       String(weekEndDate.getUTCDate()).padStart(2, "0");
 
-    const startStr = formatICalDate(weekStart) + "T000000Z";
-    const endStr = formatICalDate(weekEnd) + "T000000Z";
+    // The query range spans local midnight to local midnight in the display
+    // time zone, expressed in UTC as CalDAV requires.
+    const startStr = localMidnightAsUtcString(weekStart);
+    const endStr = localMidnightAsUtcString(weekEnd);
 
     let events: CalDavEvent[];
 
