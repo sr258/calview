@@ -269,6 +269,46 @@
 }
 
 
+/* Status modifiers in the calendar view. Accessible events get their
+   background inline (per-person tint), which overrides the schedule's
+   background-image hatching, so tentative events use an overlay instead. */
+.cal-event.slot-tentative::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent 0 4px,
+    rgba(255, 255, 255, 0.6) 4px 8px
+  );
+}
+
+/* Keep the label above the hatching overlay */
+.cal-event.slot-tentative .cal-event-inner {
+  position: relative;
+  z-index: 1;
+}
+
+.cal-event.slot-tentative,
+.cal-event.slot-free-event {
+  border-left-style: dashed;
+}
+
+/* Free and cancelled events don't block time: render them faded */
+.cal-event.slot-free-event,
+.cal-event.slot-cancelled {
+  opacity: 0.55;
+}
+
+.cal-event.slot-cancelled .cal-event-label {
+  text-decoration: line-through;
+}
+
+.cal-event.slot-private .cal-event-label {
+  font-style: italic;
+}
+
 /* Reuse the schedule slot status classes for background colors.
    They're already defined in schedule.css so no need to repeat.
    The .cal-event inherits them via the shared class. */

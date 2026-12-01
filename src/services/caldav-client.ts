@@ -237,12 +237,16 @@ export function parsePrincipalSearchResponse(xml: string): CalDavUser[] {
  * into a list of CalDavEvent records.
  *
  * Ported from: CalDavClient.java parseCalendarQueryResponse() lines 389-418
+ *
+ * @param maskPrivate when true, PRIVATE/CONFIDENTIAL events are returned
+ *                    without details (see `parseICalendarData`)
  */
 export function parseCalendarQueryResponse(
   xml: string,
   accessible: boolean,
   rangeStart?: string,
-  rangeEnd?: string
+  rangeEnd?: string,
+  maskPrivate = false
 ): CalDavEvent[] {
   const events: CalDavEvent[] = [];
   try {
@@ -271,7 +275,7 @@ export function parseCalendarQueryResponse(
         continue;
       }
 
-      events.push(...parseICalendarData(calendarData, accessible, rangeStart, rangeEnd));
+      events.push(...parseICalendarData(calendarData, accessible, rangeStart, rangeEnd, maskPrivate));
     }
   } catch (e) {
     if (e instanceof CalDavError) {
@@ -604,6 +608,24 @@ export async function searchUsers(
 }
 
 /**
+ * Returns whether a principal href belongs to the logged-in user, i.e. its
+ * last path segment equals the username (e.g. "/caldav.php/jdoe/" for
+ * "jdoe", the DAViCal principal URL layout). Comparison is case-insensitive.
+ */
+export function isOwnCalendar(userHref: string, username: string): boolean {
+  const segments = userHref.split("/").filter((s) => s !== "");
+  const last = segments[segments.length - 1];
+  if (last === undefined) return false;
+  let decoded = last;
+  try {
+    decoded = decodeURIComponent(last);
+  } catch {
+    // keep the raw segment if it is not valid percent-encoding
+  }
+  return decoded.toLowerCase() === username.trim().toLowerCase();
+}
+
+/**
  * Fetches events for the specified week from a user's default calendar.
  *
  * Uses a smart fallback strategy: first attempts a calendar-query for full
@@ -666,7 +688,10 @@ export async function fetchWeekEvents(
         password,
         reportXml
       );
-      events = parseCalendarQueryResponse(responseBody, true, weekStart, weekEnd);
+      // Private/confidential appointments of other people are shown without
+      // details, like Outlook does; your own calendar keeps all details.
+      const maskPrivate = !isOwnCalendar(userHref, username);
+      events = parseCalendarQueryResponse(responseBody, true, weekStart, weekEnd, maskPrivate);
     } catch (e) {
       if (
         e instanceof CalDavError &&
