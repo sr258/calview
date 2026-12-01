@@ -223,11 +223,22 @@
   color: var(--cv-warning-text);
 }
 
-/* Busy-Tentative (yellow, lighter) */
-.slot-busy-tentative {
-  background-color: color-mix(in srgb, var(--cv-warning) 8%, transparent);
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--cv-warning) 60%, transparent);
-  color: var(--cv-warning-text);
+/* Tentative ("Mit Vorbehalt"): modifier on top of .slot-busy / .slot-busy-fb.
+   Diagonal hatching over the base color, lighter left bar. */
+.slot-tentative {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent 0 4px,
+    rgba(255, 255, 255, 0.75) 4px 8px
+  );
+}
+
+.slot-busy.slot-tentative {
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--cv-primary) 45%, transparent);
+}
+
+.slot-busy-fb.slot-tentative {
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--cv-warning) 45%, transparent);
 }
 
 /* Busy-Unavailable (red) */
@@ -240,6 +251,38 @@
 /* "All Free" row: everyone is free (green) */
 .slot-all-free {
   background-color: var(--cv-success-10);
+}
+
+/* Event shown as "Frei" (TRANSP:TRANSPARENT / Outlook "Frei"): does not block
+   time, so only a faint outline-like tint */
+.slot-free-event {
+  background-color: var(--cv-contrast-5);
+  box-shadow: inset 3px 0 0 var(--cv-contrast-20);
+  color: var(--cv-text-secondary);
+}
+
+/* Cancelled event: does not block time, struck through */
+.slot-cancelled {
+  background-color: transparent;
+  box-shadow: inset 3px 0 0 var(--cv-contrast-10);
+  color: var(--cv-text-secondary);
+  text-decoration: line-through;
+}
+
+/* Private / confidential event: shown without details */
+.slot-private {
+  font-style: italic;
+}
+
+/* "All Free" row: everyone is free except for tentative appointments
+   (green, hatched) */
+.slot-all-free-tentative {
+  background-color: var(--cv-success-10);
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent 0 4px,
+    rgba(255, 255, 255, 0.8) 4px 8px
+  );
 }
 
 /* "All Free" row: at least one person busy (subtle gray) */

@@ -18,12 +18,14 @@ import {
   escapeXml,
   discoverUsers,
   searchUsers,
+  isOwnCalendar,
 } from "./caldav-client.js";
 import {
   parseICalendarData,
   parseFreeBusyResponse,
   parseDurationMinutes,
   expandRRule,
+  deriveFreeBusyType,
 } from "./ical-parser.js";
 import { CalDavError } from "../model/types.js";
 
@@ -194,6 +196,7 @@ DTEND:20250217T000000Z
 FREEBUSY;FBTYPE=BUSY:20250210T140000Z/20250210T150000Z
 FREEBUSY;FBTYPE=BUSY-TENTATIVE:20250211T090000Z/20250211T100000Z
 FREEBUSY;FBTYPE=BUSY-UNAVAILABLE:20250212T080000Z/20250212T083000Z
+FREEBUSY;FBTYPE=FREE:20250213T080000Z/20250213T170000Z
 END:VFREEBUSY
 END:VCALENDAR`;
 
@@ -1065,7 +1068,7 @@ END:VCALENDAR`;
     expect(events.some((e) => e.date === "2025-02-24")).toBe(true);
   });
 
-  it("filters out cancelled occurrences via STATUS:CANCELLED", () => {
+  it("keeps cancelled occurrences via STATUS:CANCELLED, flagged as cancelled", () => {
     const ical = `BEGIN:VCALENDAR
 VERSION:2.0
 BEGIN:VEVENT
@@ -1096,11 +1099,140 @@ END:VCALENDAR`;
 
     const events = parseICalendarData(ical, true);
 
-    expect(events).toHaveLength(2);
-    expect(events[0].date).toBe("2025-02-10");
-    expect(events[1].date).toBe("2025-02-24");
-    // Feb 17 (CANCELLED) should NOT appear
-    expect(events.find((e) => e.date === "2025-02-17")).toBeUndefined();
+    expect(events).toHaveLength(3);
+    const cancelled = events.find((e) => e.date === "2025-02-17")!;
+    expect(cancelled.cancelled).toBe(true);
+    expect(cancelled.status).toBe("FREE");
+    expect(events.filter((e) => e.cancelled)).toHaveLength(1);
+  });
+
+  it("a cancelled override replaces the regular occurrence of a recurring series", () => {
+    const ical = `BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+DTSTART:20250210T100000Z
+DTEND:20250210T110000Z
+RRULE:FREQ=WEEKLY;COUNT=3
+SUMMARY:Weekly Meeting
+UID:series@example.com
+END:VEVENT
+BEGIN:VEVENT
+DTSTART:20250217T100000Z
+DTEND:20250217T110000Z
+RECURRENCE-ID:20250217T100000Z
+SUMMARY:Weekly Meeting
+STATUS:CANCELLED
+UID:series@example.com
+END:VEVENT
+END:VCALENDAR`;
+
+    const events = parseICalendarData(ical, true, "2025-02-10", "2025-03-03");
+    const feb17 = events.filter((e) => e.date === "2025-02-17");
+
+    expect(events).toHaveLength(3);
+    expect(feb17).toHaveLength(1);
+    expect(feb17[0].cancelled).toBe(true);
+  });
+});
+
+// =========================================================================
+// Event status / availability / classification
+// =========================================================================
+
+describe("event status and classification", () => {
+  function parseSingle(props: string, maskPrivate = false) {
+    const ical = `BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+DTSTART:20250210T100000Z
+DTEND:20250210T110000Z
+SUMMARY:Secret Meeting
+LOCATION:Room 1
+UID:status@example.com
+${props}
+END:VEVENT
+END:VCALENDAR`;
+    const events = parseICalendarData(ical, true, undefined, undefined, maskPrivate);
+    expect(events).toHaveLength(1);
+    return events[0];
+  }
+
+  it("defaults to BUSY / PUBLIC / not cancelled", () => {
+    const ev = parseSingle("");
+    expect(ev.status).toBe("BUSY");
+    expect(ev.classification).toBe("PUBLIC");
+    expect(ev.cancelled).toBe(false);
+  });
+
+  it("maps STATUS:TENTATIVE to BUSY-TENTATIVE", () => {
+    expect(parseSingle("STATUS:TENTATIVE").status).toBe("BUSY-TENTATIVE");
+  });
+
+  it("maps STATUS:CONFIRMED to BUSY", () => {
+    expect(parseSingle("STATUS:CONFIRMED").status).toBe("BUSY");
+  });
+
+  it("maps TRANSP:TRANSPARENT to FREE", () => {
+    expect(parseSingle("TRANSP:TRANSPARENT").status).toBe("FREE");
+  });
+
+  it("maps Outlook's X-MICROSOFT-CDO-BUSYSTATUS:OOF to BUSY-UNAVAILABLE", () => {
+    expect(parseSingle("X-MICROSOFT-CDO-BUSYSTATUS:OOF").status).toBe("BUSY-UNAVAILABLE");
+  });
+
+  it("parses the CLASS property", () => {
+    expect(parseSingle("CLASS:PRIVATE").classification).toBe("PRIVATE");
+    expect(parseSingle("CLASS:CONFIDENTIAL").classification).toBe("CONFIDENTIAL");
+    // RFC 5545: unknown classes must be treated as PRIVATE
+    expect(parseSingle("CLASS:X-SECRET").classification).toBe("PRIVATE");
+  });
+
+  it("keeps details of private events when not masking (own calendar)", () => {
+    const ev = parseSingle("CLASS:PRIVATE");
+    expect(ev.accessible).toBe(true);
+    expect(ev.summary).toBe("Secret Meeting");
+  });
+
+  it("strips all details of private events when masking", () => {
+    const ev = parseSingle("CLASS:PRIVATE\nSTATUS:TENTATIVE", true);
+    expect(ev.accessible).toBe(false);
+    expect(ev.summary).toBeNull();
+    expect(ev.location).toBeUndefined();
+    expect(ev.uid).toBeUndefined();
+    expect(ev.classification).toBe("PRIVATE");
+    expect(ev.status).toBe("BUSY-TENTATIVE");
+    expect(ev.startTime).not.toBeNull();
+  });
+
+  it("does not mask public events", () => {
+    expect(parseSingle("CLASS:PUBLIC", true).accessible).toBe(true);
+  });
+});
+
+describe("deriveFreeBusyType", () => {
+  it("follows RFC 4791 for standard properties", () => {
+    expect(deriveFreeBusyType(null, null, null)).toBe("BUSY");
+    expect(deriveFreeBusyType("TENTATIVE", "OPAQUE", null)).toBe("BUSY-TENTATIVE");
+    expect(deriveFreeBusyType("TENTATIVE", "TRANSPARENT", null)).toBe("FREE");
+    expect(deriveFreeBusyType("CANCELLED", null, null)).toBe("FREE");
+  });
+
+  it("prefers X-MICROSOFT-CDO-BUSYSTATUS, except for cancelled events", () => {
+    expect(deriveFreeBusyType(null, "TRANSPARENT", "BUSY")).toBe("BUSY");
+    expect(deriveFreeBusyType(null, null, "TENTATIVE")).toBe("BUSY-TENTATIVE");
+    expect(deriveFreeBusyType(null, null, "FREE")).toBe("FREE");
+    expect(deriveFreeBusyType("CANCELLED", null, "OOF")).toBe("FREE");
+    expect(deriveFreeBusyType("TENTATIVE", null, "WORKINGELSEWHERE")).toBe("BUSY-TENTATIVE");
+  });
+});
+
+describe("isOwnCalendar", () => {
+  it("matches the last path segment against the username", () => {
+    expect(isOwnCalendar("/caldav.php/jdoe/", "jdoe")).toBe(true);
+    expect(isOwnCalendar("/caldav.php/JDoe", "jdoe")).toBe(true);
+    expect(isOwnCalendar("/caldav.php/j%40doe/", "j@doe")).toBe(true);
+    expect(isOwnCalendar("/caldav.php/other/", "jdoe")).toBe(false);
+    expect(isOwnCalendar("/", "jdoe")).toBe(false);
   });
 });
 

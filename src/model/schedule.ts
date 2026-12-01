@@ -155,29 +155,29 @@ export function findOverlappingEvents(
 // ─── Event Priority & Selection ──────────────────────────────────────────────
 
 /**
- * Returns a numeric priority for an event based on its status.
- * Higher values = more significant.
+ * Returns a numeric priority for an event based on its free/busy type.
+ * Higher values = more significant. Cancelled events rank lowest.
  *
  * Ported from: CalDavView.java eventPriority() lines 647-654
  */
 export function eventPriority(event: CalDavEvent): number {
+  if (event.cancelled) return 0;
   switch (event.status) {
     case "BUSY-UNAVAILABLE":
-      return 3;
+      return 4;
     case "BUSY":
-      return 2;
+      return 3;
     case "BUSY-TENTATIVE":
-      return 1;
-    default:
-      // PUBLIC, PRIVATE, CONFIDENTIAL from calendar-query are treated as BUSY
       return 2;
+    case "FREE":
+      return 1;
   }
 }
 
 /**
  * Selects the most "significant" event for display when multiple events
- * overlap a slot. Priority: BUSY-UNAVAILABLE > BUSY > BUSY-TENTATIVE > other.
- * Among equal priority, prefers accessible events (which have details).
+ * overlap a slot. Priority: BUSY-UNAVAILABLE > BUSY > BUSY-TENTATIVE > FREE
+ * > cancelled. Among equal priority, prefers accessible events (which have details).
  *
  * Ported from: CalDavView.java selectPrimaryEvent() lines 635-645
  */
@@ -197,27 +197,106 @@ export function selectPrimaryEvent(events: CalDavEvent[]): CalDavEvent {
   return best;
 }
 
+// ─── Status helpers ──────────────────────────────────────────────────────────
+
+/**
+ * Whether an event definitely blocks its time (BUSY or BUSY-UNAVAILABLE and
+ * not cancelled). Tentative, free and cancelled events do not.
+ */
+export function blocksTime(event: CalDavEvent): boolean {
+  return !event.cancelled && (event.status === "BUSY" || event.status === "BUSY-UNAVAILABLE");
+}
+
+/**
+ * Whether an event is tentative (BUSY-TENTATIVE and not cancelled).
+ */
+export function isTentative(event: CalDavEvent): boolean {
+  return !event.cancelled && event.status === "BUSY-TENTATIVE";
+}
+
+/**
+ * Whether an event is classified as private or confidential.
+ */
+export function isPrivateEvent(event: CalDavEvent): boolean {
+  return event.classification === "PRIVATE" || event.classification === "CONFIDENTIAL";
+}
+
+/**
+ * Returns the German display label for an event's availability
+ * (Outlook's "Anzeigen als").
+ */
+export function getAvailabilityLabel(event: CalDavEvent): string {
+  if (event.cancelled) return "Abgesagt";
+  switch (event.status) {
+    case "BUSY-TENTATIVE":
+      return "Mit Vorbehalt";
+    case "BUSY-UNAVAILABLE":
+      return "Abwesend";
+    case "FREE":
+      return "Frei";
+    case "BUSY":
+      return "Gebucht";
+  }
+}
+
+/**
+ * Returns the German display label for an event's classification (CLASS).
+ */
+export function getClassificationLabel(event: CalDavEvent): string {
+  switch (event.classification) {
+    case "PRIVATE":
+      return "Privat";
+    case "CONFIDENTIAL":
+      return "Vertraulich";
+    default:
+      return "Öffentlich";
+  }
+}
+
+/** Label shown for private events whose details are not visible. */
+const PRIVATE_LABEL = "\u{1F512} Privat";
+
+/** Tooltip title for private events whose details are not visible. */
+const PRIVATE_TITLE = "\u{1F512} Privater Termin";
+
 // ─── CSS Class & Label ───────────────────────────────────────────────────────
 
 /**
- * Determines the CSS class for a slot based on the primary event.
+ * Determines the CSS class(es) for a slot based on the primary event.
+ *
+ * - Base color: "slot-busy" (details visible, blue), "slot-busy-fb" (free/busy
+ *   only, orange), "slot-busy-unavailable" (out of office, red),
+ *   "slot-free-event" (shown as free) or "slot-cancelled" (cancelled)
+ * - Modifiers: "slot-tentative" (hatched) and "slot-private" (private /
+ *   confidential event)
  *
  * Ported from: CalDavView.java getCssClassForEvent() lines 659-670
  */
 export function getCssClassForEvent(event: CalDavEvent): string {
-  if (event.accessible) {
-    // Full calendar access - blue
-    return "slot-busy";
+  const classes: string[] = [];
+  const baseBusy = event.accessible ? "slot-busy" : "slot-busy-fb";
+  if (event.cancelled) {
+    classes.push("slot-cancelled");
+  } else {
+    switch (event.status) {
+      case "BUSY-UNAVAILABLE":
+        classes.push("slot-busy-unavailable");
+        break;
+      case "FREE":
+        classes.push("slot-free-event");
+        break;
+      case "BUSY-TENTATIVE":
+        classes.push(baseBusy, "slot-tentative");
+        break;
+      case "BUSY":
+        classes.push(baseBusy);
+        break;
+    }
   }
-  // Free-busy only - color based on FBTYPE
-  switch (event.status) {
-    case "BUSY-TENTATIVE":
-      return "slot-busy-tentative";
-    case "BUSY-UNAVAILABLE":
-      return "slot-busy-unavailable";
-    default:
-      return "slot-busy-fb";
+  if (isPrivateEvent(event)) {
+    classes.push("slot-private");
   }
+  return classes.join(" ");
 }
 
 /**
@@ -227,16 +306,18 @@ export function getCssClassForEvent(event: CalDavEvent): string {
  * Ported from: CalDavView.java getSlotLabel() lines 676-682
  */
 export function getSlotLabel(event: CalDavEvent, colSpan: number = 1): string | null {
-  if (event.accessible && event.summary !== null) {
-    const summary = event.summary;
-    // Scale max characters based on available width (colSpan * 5px column width)
-    // Approximate 6px per character at the small font size
-    const maxChars = Math.max(8, Math.floor((colSpan * 5) / 6));
-    return summary.length > maxChars
-      ? summary.substring(0, maxChars - 1) + "\u2026"
-      : summary;
+  if (!(event.accessible && event.summary !== null)) {
+    // Private appointments are shown, but without any details. The short
+    // fixed label is not truncated here (the cell clips it via CSS).
+    return isPrivateEvent(event) ? PRIVATE_LABEL : null;
   }
-  return null;
+  const text = event.summary;
+  // Scale max characters based on available width (colSpan * 5px column width)
+  // Approximate 6px per character at the small font size
+  const maxChars = Math.max(8, Math.floor((colSpan * 5) / 6));
+  return text.length > maxChars
+    ? text.substring(0, maxChars - 1) + "\u2026"
+    : text;
 }
 
 /**
@@ -245,7 +326,7 @@ export function getSlotLabel(event: CalDavEvent, colSpan: number = 1): string | 
  * enabling colSpan merging in the schedule grid.
  */
 export function getEventKey(event: CalDavEvent): string {
-  return `${event.date}|${event.startTime}|${event.endTime}|${event.summary}|${event.status}|${event.accessible}`;
+  return `${event.date}|${event.startTime}|${event.endTime}|${event.summary}|${event.status}|${event.classification ?? "PUBLIC"}|${event.cancelled === true}|${event.accessible}`;
 }
 
 /**
@@ -274,8 +355,11 @@ export function getSharedEventKeys(event: CalDavEvent): string[] {
 
 /**
  * Builds a tooltip string listing all overlapping events in a slot.
- * Shows event summaries and exact times for accessible events,
- * or just the busy type for free-busy-only events.
+ * Shows event summaries and exact times for accessible events, "Privater
+ * Termin" for private events without details, or just the busy type for
+ * free-busy-only events. Non-default availability (tentative, free, out of
+ * office, cancelled) is added as a separate "Status:" line, so the first line
+ * keeps the "Summary (HH:mm - HH:mm)" format used by `recomputeLabel`.
  *
  * Ported from: CalDavView.java buildTooltip() lines 689-716
  *
@@ -294,26 +378,29 @@ export function buildTooltip(
 
   const lines: string[] = [];
   for (const event of events) {
-    if (event.accessible && event.summary !== null) {
-      let line = event.summary;
-      if (event.startTime !== null && event.endTime !== null) {
-        line += ` (${formatTimeForDisplay(event.startTime)} - ${formatTimeForDisplay(event.endTime)})`;
-      }
-      if (event.location) {
-        line += `\nOrt: ${event.location}`;
-      }
-      if (event.attendees && event.attendees.length > 0) {
-        line += `\nTeilnehmer: ${event.attendees.join(", ")}`;
-      }
-      lines.push(line);
-    } else {
-      // Free-busy only
-      let line = event.status;
-      if (event.startTime !== null && event.endTime !== null) {
-        line += ` (${formatTimeForDisplay(event.startTime)} - ${formatTimeForDisplay(event.endTime)})`;
-      }
-      lines.push(line);
+    const hasDetails = event.accessible && event.summary !== null;
+    const isPrivate = !hasDetails && isPrivateEvent(event);
+    let line = hasDetails
+      ? event.summary!
+      : isPrivate
+        ? PRIVATE_TITLE
+        : getAvailabilityLabel(event); // free-busy only
+    if (event.startTime !== null && event.endTime !== null) {
+      line += ` (${formatTimeForDisplay(event.startTime)} - ${formatTimeForDisplay(event.endTime)})`;
     }
+    if ((hasDetails || isPrivate) && (event.status !== "BUSY" || event.cancelled)) {
+      line += `\nStatus: ${getAvailabilityLabel(event)}`;
+    }
+    if (hasDetails && isPrivateEvent(event)) {
+      line += `\nVertraulichkeit: ${getClassificationLabel(event)}`;
+    }
+    if (hasDetails && event.location) {
+      line += `\nOrt: ${event.location}`;
+    }
+    if (hasDetails && event.attendees && event.attendees.length > 0) {
+      line += `\nTeilnehmer: ${event.attendees.join(", ")}`;
+    }
+    lines.push(line);
   }
 
   return lines.join("\n");
@@ -367,14 +454,18 @@ export function computeUserSlots(
         // Free slot
         slots[key] = { cssClass: "", label: null, tooltip: null, busy: false, eventKey: null, events: [] };
       } else {
-        // Busy slot - determine the most significant event for display
+        // Occupied slot - determine the most significant event for display.
+        // Only definitely busy events make the slot busy; tentative events
+        // mark it as tentative, free and cancelled events leave it free.
         const primaryEvent = selectPrimaryEvent(overlapping);
         const cssClass = getCssClassForEvent(primaryEvent);
         const label = getSlotLabel(primaryEvent);
         const tooltip = buildTooltip(overlapping, time, slotEnd);
         const eventKey = getEventKey(primaryEvent);
+        const busy = blocksTime(primaryEvent);
+        const tentative = !busy && isTentative(primaryEvent);
 
-        slots[key] = { cssClass, label, tooltip, busy: true, eventKey, events: overlapping };
+        slots[key] = { cssClass, label, tooltip, busy, tentative, eventKey, events: overlapping };
       }
     }
   }
@@ -385,6 +476,8 @@ export function computeUserSlots(
 /**
  * Computes the "All Free" row slots based on all user rows.
  * For each slot key: if no user row has busy=true, the slot is "all free".
+ * If it is all free except for tentative appointments, it is marked as
+ * "all free (tentative)" instead.
  *
  * Ported from: CalDavView.java computeAllFreeSlots() lines 581-599
  */
@@ -399,8 +492,19 @@ export function computeAllFreeSlots(
       const slot = row.slots[key];
       return slot === undefined || !slot.busy;
     });
+    const anyTentative = userRows.some((row) => row.slots[key]?.tentative === true);
 
-    if (allFree) {
+    if (allFree && anyTentative) {
+      slots[key] = {
+        cssClass: "slot-all-free-tentative",
+        label: null,
+        tooltip: "Alle frei, aber mit Terminen unter Vorbehalt",
+        busy: false,
+        tentative: true,
+        eventKey: null,
+        events: [],
+      };
+    } else if (allFree) {
       slots[key] = {
         cssClass: "slot-all-free",
         label: null,

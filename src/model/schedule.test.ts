@@ -60,7 +60,7 @@ function makeEvent(overrides: Partial<CalDavEvent> = {}): CalDavEvent {
     endDate: overrides.date ?? "2025-02-10",
     startTime: "10:00",
     endTime: "11:00",
-    status: "PUBLIC",
+    status: "BUSY",
     accessible: true,
     ...overrides,
   };
@@ -261,22 +261,29 @@ describe("findOverlappingEvents", () => {
 // ─── Event Priority ──────────────────────────────────────────────────────────
 
 describe("eventPriority", () => {
-  it("BUSY-UNAVAILABLE has highest priority (3)", () => {
-    expect(eventPriority(makeEvent({ status: "BUSY-UNAVAILABLE" }))).toBe(3);
+  it("BUSY-UNAVAILABLE has highest priority (4)", () => {
+    expect(eventPriority(makeEvent({ status: "BUSY-UNAVAILABLE" }))).toBe(4);
   });
 
-  it("BUSY has priority 2", () => {
-    expect(eventPriority(makeEvent({ status: "BUSY" }))).toBe(2);
+  it("BUSY has priority 3", () => {
+    expect(eventPriority(makeEvent({ status: "BUSY" }))).toBe(3);
   });
 
-  it("BUSY-TENTATIVE has priority 1", () => {
-    expect(eventPriority(makeEvent({ status: "BUSY-TENTATIVE" }))).toBe(1);
+  it("BUSY-TENTATIVE has priority 2", () => {
+    expect(eventPriority(makeEvent({ status: "BUSY-TENTATIVE" }))).toBe(2);
   });
 
-  it("PUBLIC/PRIVATE/other defaults to priority 2", () => {
-    expect(eventPriority(makeEvent({ status: "PUBLIC" }))).toBe(2);
-    expect(eventPriority(makeEvent({ status: "PRIVATE" }))).toBe(2);
-    expect(eventPriority(makeEvent({ status: "CONFIDENTIAL" }))).toBe(2);
+  it("FREE has priority 1", () => {
+    expect(eventPriority(makeEvent({ status: "FREE" }))).toBe(1);
+  });
+
+  it("cancelled events have the lowest priority (0)", () => {
+    expect(eventPriority(makeEvent({ status: "FREE", cancelled: true }))).toBe(0);
+  });
+
+  it("classification does not affect priority", () => {
+    expect(eventPriority(makeEvent({ classification: "PRIVATE" }))).toBe(3);
+    expect(eventPriority(makeEvent({ classification: "CONFIDENTIAL" }))).toBe(3);
   });
 });
 
@@ -317,12 +324,45 @@ describe("getCssClassForEvent", () => {
     );
   });
 
-  it("returns 'slot-busy-tentative' for BUSY-TENTATIVE free-busy", () => {
+  it("returns 'slot-busy-fb slot-tentative' for BUSY-TENTATIVE free-busy", () => {
     expect(
       getCssClassForEvent(
         makeEvent({ accessible: false, status: "BUSY-TENTATIVE" })
       )
-    ).toBe("slot-busy-tentative");
+    ).toBe("slot-busy-fb slot-tentative");
+  });
+
+  it("returns 'slot-busy slot-tentative' for accessible tentative events", () => {
+    expect(
+      getCssClassForEvent(makeEvent({ status: "BUSY-TENTATIVE" }))
+    ).toBe("slot-busy slot-tentative");
+  });
+
+  it("returns 'slot-busy-unavailable' for accessible out-of-office events", () => {
+    expect(
+      getCssClassForEvent(makeEvent({ status: "BUSY-UNAVAILABLE" }))
+    ).toBe("slot-busy-unavailable");
+  });
+
+  it("returns 'slot-free-event' for events shown as free", () => {
+    expect(getCssClassForEvent(makeEvent({ status: "FREE" }))).toBe("slot-free-event");
+  });
+
+  it("returns 'slot-cancelled' for cancelled events", () => {
+    expect(
+      getCssClassForEvent(makeEvent({ status: "FREE", cancelled: true }))
+    ).toBe("slot-cancelled");
+  });
+
+  it("adds 'slot-private' for private and confidential events", () => {
+    expect(
+      getCssClassForEvent(
+        makeEvent({ accessible: false, summary: null, classification: "PRIVATE" })
+      )
+    ).toBe("slot-busy-fb slot-private");
+    expect(
+      getCssClassForEvent(makeEvent({ classification: "CONFIDENTIAL", status: "BUSY-TENTATIVE" }))
+    ).toBe("slot-busy slot-tentative slot-private");
   });
 
   it("returns 'slot-busy-unavailable' for BUSY-UNAVAILABLE free-busy", () => {
@@ -360,6 +400,12 @@ describe("getSlotLabel", () => {
     ).toBeNull();
   });
 
+  it("returns a fixed 'Privat' label for private events without details", () => {
+    expect(
+      getSlotLabel(makeEvent({ accessible: false, summary: null, classification: "PRIVATE" }))
+    ).toBe("\u{1F512} Privat");
+  });
+
   it("returns null when summary is null", () => {
     expect(getSlotLabel(makeEvent({ summary: null }))).toBeNull();
   });
@@ -384,13 +430,13 @@ describe("getEventKey", () => {
       startTime: "10:00",
       endTime: "11:00",
       summary: "Meeting",
-      status: "PUBLIC",
+      status: "BUSY",
       accessible: true,
     });
 
     const key = getEventKey(event);
 
-    expect(key).toBe("2025-02-10|10:00|11:00|Meeting|PUBLIC|true");
+    expect(key).toBe("2025-02-10|10:00|11:00|Meeting|BUSY|PUBLIC|false|true");
   });
 
   it("produces different keys for different events", () => {
@@ -445,7 +491,47 @@ describe("buildTooltip", () => {
 
     const tooltip = buildTooltip(events, "10:00", "10:05");
 
-    expect(tooltip).toBe("BUSY (10:00 - 11:00)");
+    expect(tooltip).toBe("Gebucht (10:00 - 11:00)");
+  });
+
+  it("localizes the free-busy type of non-accessible events", () => {
+    const tooltip = buildTooltip(
+      [makeEvent({ accessible: false, summary: null, status: "BUSY-TENTATIVE" })],
+      "10:00",
+      "10:05"
+    );
+
+    expect(tooltip).toBe("Mit Vorbehalt (10:00 - 11:00)");
+  });
+
+  it("adds a status line for non-default availability of accessible events", () => {
+    const tooltip = buildTooltip(
+      [makeEvent({ summary: "Meeting", status: "BUSY-TENTATIVE" })],
+      "10:00",
+      "10:05"
+    );
+
+    expect(tooltip).toBe("Meeting (10:00 - 11:00)\nStatus: Mit Vorbehalt");
+  });
+
+  it("marks cancelled events in the tooltip", () => {
+    const tooltip = buildTooltip(
+      [makeEvent({ summary: "Meeting", status: "FREE", cancelled: true })],
+      "10:00",
+      "10:05"
+    );
+
+    expect(tooltip).toBe("Meeting (10:00 - 11:00)\nStatus: Abgesagt");
+  });
+
+  it("shows private events without details", () => {
+    const tooltip = buildTooltip(
+      [makeEvent({ accessible: false, summary: null, classification: "PRIVATE" })],
+      "10:00",
+      "10:05"
+    );
+
+    expect(tooltip).toBe("\u{1F512} Privater Termin (10:00 - 11:00)");
   });
 
   it("joins multiple events with newlines", () => {
@@ -747,6 +833,66 @@ describe("computeAllFreeSlots", () => {
 
     expect(allFreeSlots["0-10:00"].cssClass).toBe("slot-not-all-free");
     expect(allFreeSlots["0-10:00"].busy).toBe(true);
+  });
+});
+
+// ─── Availability-aware slots ───────────────────────────────────────────────
+
+describe("availability states in the schedule", () => {
+  const user1 = makeUser("User 1", "/user1/");
+  const user2 = makeUser("User 2", "/user2/");
+
+  function summaryFor(events1: CalDavEvent[], events2: CalDavEvent[] = []) {
+    const events = new Map<string, CalDavEvent[]>([
+      ["/user1/", events1],
+      ["/user2/", events2],
+    ]);
+    const rows = buildScheduleRows([user1, user2], events, new Set(), "2025-02-10");
+    return { rows, summary: rows[2].slots["0-10:00"] };
+  }
+
+  it("tentative events are not busy but mark the slot as tentative", () => {
+    const { rows, summary } = summaryFor([makeEvent({ status: "BUSY-TENTATIVE" })]);
+
+    expect(rows[0].slots["0-10:00"].busy).toBe(false);
+    expect(rows[0].slots["0-10:00"].tentative).toBe(true);
+    expect(rows[0].slots["0-10:00"].events).toHaveLength(1);
+    expect(summary.cssClass).toBe("slot-all-free-tentative");
+    expect(summary.busy).toBe(false);
+  });
+
+  it("a definitely busy event outweighs a tentative one in the summary row", () => {
+    const { summary } = summaryFor(
+      [makeEvent({ status: "BUSY-TENTATIVE" })],
+      [makeEvent({ status: "BUSY" })]
+    );
+
+    expect(summary.cssClass).toBe("slot-not-all-free");
+  });
+
+  it("free and cancelled events do not block the slot", () => {
+    const { rows, summary } = summaryFor(
+      [makeEvent({ status: "FREE" })],
+      [makeEvent({ status: "FREE", cancelled: true })]
+    );
+
+    expect(rows[0].slots["0-10:00"].busy).toBe(false);
+    expect(rows[0].slots["0-10:00"].tentative).toBe(false);
+    expect(rows[0].slots["0-10:00"].cssClass).toBe("slot-free-event");
+    expect(rows[1].slots["0-10:00"].cssClass).toBe("slot-cancelled");
+    expect(summary.cssClass).toBe("slot-all-free");
+  });
+
+  it("out-of-office and private events are busy", () => {
+    const { rows, summary } = summaryFor(
+      [makeEvent({ status: "BUSY-UNAVAILABLE" })],
+      [makeEvent({ accessible: false, summary: null, classification: "PRIVATE" })]
+    );
+
+    expect(rows[0].slots["0-10:00"].busy).toBe(true);
+    expect(rows[1].slots["0-10:00"].busy).toBe(true);
+    expect(rows[1].slots["0-10:00"].label).toBe("\u{1F512} Privat");
+    expect(summary.cssClass).toBe("slot-not-all-free");
   });
 });
 
