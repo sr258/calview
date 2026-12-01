@@ -25,6 +25,8 @@ import {
   buildPositionedEventsForDay,
   formatTimeForDisplay,
   getCssClassForEvent,
+  getAvailabilityLabel,
+  isPrivateEvent,
 } from "../model/schedule.js";
 import type { EventWithOwner, PositionedEvent } from "../model/types.js";
 import type { OutlookAppointmentParams } from "../services/outlook.js";
@@ -319,6 +321,8 @@ function CalendarEventBlock({ pe, onEventClick }: CalendarEventBlockProps) {
     : user.displayName;
   if (event.accessible && event.summary) {
     label = event.summary;
+  } else if (isPrivateEvent(event)) {
+    label = `\u{1F512} Privat \u2013 ${label}`;
   }
 
   // Build time string
@@ -330,6 +334,9 @@ function CalendarEventBlock({ pe, onEventClick }: CalendarEventBlockProps) {
   // Tooltip
   const tooltipParts = [label];
   if (timeStr) tooltipParts.push(timeStr);
+  if (event.status !== "BUSY" || event.cancelled) {
+    tooltipParts.push(`Status: ${getAvailabilityLabel(event)}`);
+  }
   tooltipParts.push(
     isShared
       ? `Gemeinsamer Termin: ${owners.map((o) => o.user.displayName).join("; ")}`
