@@ -96,7 +96,7 @@ function EventDetailsEntry({ user, event }: EventWithOwner) {
       {event.attendees && event.attendees.length > 0 && (
         <div class="outlook-mock-field">
           <span class="outlook-mock-label">Teilnehmer:</span>
-          <span class="outlook-mock-value">{event.attendees.join(", ")}</span>
+          <span class="outlook-mock-value">{event.attendees.join("; ")}</span>
         </div>
       )}
 

@@ -87,7 +87,7 @@ export function OutlookMockDialog({ params, onClose }: OutlookMockDialogProps) {
             <span class="outlook-mock-label">Teilnehmer:</span>
             <span class="outlook-mock-value">
               {params.attendees.length > 0
-                ? params.attendees.join(", ")
+                ? params.attendees.join("; ")
                 : "(keine)"}
             </span>
           </div>

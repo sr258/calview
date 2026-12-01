@@ -398,7 +398,7 @@ export function buildTooltip(
       line += `\nOrt: ${event.location}`;
     }
     if (hasDetails && event.attendees && event.attendees.length > 0) {
-      line += `\nTeilnehmer: ${event.attendees.join(", ")}`;
+      line += `\nTeilnehmer: ${event.attendees.join("; ")}`;
     }
     lines.push(line);
   }
@@ -976,7 +976,12 @@ export function buildPositionedEventsForDay(
         if (existing) break;
       }
       if (existing) {
-        existing.owners.push(owner);
+        // The same appointment can appear more than once in a single user's
+        // calendar (duplicate copies). Count each person only once per
+        // merged event so a solo appointment is not rendered as shared.
+        if (!existing.owners.some((o) => o.user.href === user.href)) {
+          existing.owners.push(owner);
+        }
         for (const key of keys) byKey.set(key, existing);
         continue;
       }
