@@ -2,8 +2,9 @@
  * TypeScript data model — ported from Java records.
  *
  * Design note: Using plain date/time strings instead of Date objects
- * avoids timezone pitfalls. All CalDAV times are UTC; we parse them
- * to local display strings.
+ * avoids timezone pitfalls. CalDAV times (UTC or with TZID) are converted
+ * to the display time zone (see services/timezone.ts) while parsing, so all
+ * dates and times below are local wall-clock values.
  * - Dates are ISO strings: "2025-02-10"
  * - Times are "HH:mm" strings: "14:00"
  */
