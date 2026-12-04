@@ -21,5 +21,5 @@ keyring = { version = "3", features = ["windows-native", "apple-native", "sync-s
 log = "0.4"
 
 [target.'cfg(windows)'.dependencies.windows]
-version = "0.62"
+version = "0.101"
 features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant"]
